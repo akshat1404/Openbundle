@@ -2,7 +2,7 @@
 
 ## What This Is
 
-**Openbundle** is a real, working JavaScript bundler, plus an interactive website that visualizes its own real internal analysis, five stages, one shared engine. The name is literal, not a slogan, the bundling is real, and the internals are actually visible, not simulated for the sake of looking visible. Not a toy demo wired to fake output, and not a production-grade bundler either. The target is: correct on real code within a deliberately scoped boundary, honest about what falls outside that boundary.
+**Openbundle** is a real, working JavaScript bundler, plus an interactive illustrator that visualizes its own real internal analysis, five stages, one shared engine. The illustrator lives in a **VS Code extension**: the user right-clicks a JS file in their own project, Openbundle runs the pipeline on that real code, and shows the result in a panel inside the editor. The name is literal, not a slogan, the bundling is real, and the internals are actually visible, not simulated for the sake of looking visible. Not a toy demo wired to fake output, and not a production-grade bundler either. The target is: correct on real code within a deliberately scoped boundary, honest about what falls outside that boundary.
 
 The illustrator is not a separate simplified version of the logic. It renders the exact same graph, order, merge, tree-shake, and chunk data the bundler itself produced for whatever project it just ran on.
 
@@ -10,25 +10,34 @@ The illustrator is not a separate simplified version of the logic. It renders th
 
 Two clean halves, kept genuinely separate:
 
-- **`core/`** — the engine. Parser integration, resolver, orderer, merger, tree-shaker, chunker. Plain, framework-free JS/TS modules. No UI code. No DOM. Fully unit-testable on their own.
-- **`web/`** — the site. Calls into `core/` for everything. Never reimplements or duplicates any bundling logic itself. Its only jobs are file upload, entry-point confirmation, and rendering what `core/` already computed.
+- **`core/`** — the engine. Parser integration, resolver, orderer, merger, tree-shaker, chunker. Plain, framework-free JS/TS modules. No UI code. No DOM. No `fs`. Fully unit-testable on their own.
+  - **`runPipeline(entry, readFile)`** is core's public entry point. It owns the stage sequencing: it runs each of the five stages in order, times each one, captures its error, and stops at the first failure (later stages are reported as not started). `readFile(path)` is a synchronous function core calls only for files it actually reaches; it returns the source text, or `undefined` if the file doesn't exist. Core decides *what* to read, the caller decides *where the bytes come from* (`fs` in the extension, `fixtures/` in tests).
+  - **Serializable output.** `runPipeline` returns plain JSON data only: no `Map`s, no Babel ASTs, nothing that breaks or bloats under `JSON.stringify`. The extension host and the webview talk only through `postMessage`, which passes JSON.
+- **`vscode/`** (`openbundle-vscode`) — the extension. Two sides:
+  - The **extension host** (the Node process VS Code runs the extension in) registers the commands, reads workspace files with `fs`, calls `runPipeline`, and posts the result to the webview.
+  - The **webview** is the pipeline UI, built into a single bundle with Vite. It only renders what `core/` already computed. It never reimplements or duplicates any bundling logic.
+- **`web/`** — the retired GitHub Pages site. It stays in the repo only until the webview has ported its pipeline components, then it's deleted. It is recoverable from the `web-final` tag.
 
 This separation is required, not a style preference. It's what makes each stage reviewable in isolation.
 
 ## Tech Decisions Already Made
 
 - **Parser: `@babel/parser` + `@babel/traverse`.** Not chosen for being lightweight, chosen because `@babel/traverse`'s built-in scope tracking is the actual primitive this project needs, knowing which identifier is bound where, what shadows what, what references what. Building that ourselves on top of a bare AST would just reintroduce the same risk this project exists to avoid.
-- **Client-side only, no server.** Uploaded folders are never sent anywhere. Everything, parsing, resolution, the full pipeline, runs in the browser. This is a stated design goal, not an implementation detail, and should be visible to the end user somewhere in the UI.
-- **Website, not a CLI.** A sample project ships built in. Users can also upload their own folder.
+- **Runs locally, no server.** Openbundle runs locally; your code never leaves your machine. Parsing, resolution, the full pipeline, all run inside the VS Code extension host. This is a stated design goal, not an implementation detail, and should be visible to the end user somewhere in the UI.
+- **VS Code extension, not a website or CLI.** An extension runs where the code already is and reads files itself, so there's no upload step. Commands:
+  - **"Openbundle: Bundle from this file"**, in the explorer's right-click menu on `.js`/`.mjs` files.
+  - **"Openbundle: Run on sample project"**, which runs the built-in sample from `fixtures/sample-project/`.
+- **Workspace-rooted reads.** File reads are rooted at the workspace folder that contains the right-clicked file. Paths stay project-relative, and nothing outside that folder is ever read, including through `..` segments or symlinks. Reads come from disk, so unsaved editor changes are not included. Virtual workspaces are not supported (`virtualWorkspaces: false`).
 
 ## Scope Boundaries (Explicit, Not Accidental)
 
-- ESM only. No CommonJS `require()` interop.
-- Relative imports only (`./`, `../`) get resolved and followed into the graph.
+- ESM only. No CommonJS `require()` interop. A file that uses CommonJS fails RESOLVE with a clear message. Detection uses scope analysis: `require`, `module`, or `exports` count as CommonJS only when they're unbound in that file, so a local function or variable that happens to use one of those names is never rejected.
+- No JSX and no TypeScript. Out-of-scope syntax fails RESOLVE with a readable message that names the file and the line/column. It never crashes the extension.
+- Relative imports only (`./`, `../`) get resolved and followed into the graph. A relative import that climbs above the project root (e.g. `../../outside.js` from a top-level file) fails RESOLVE with a clear error. It's never clamped to a different file inside the project.
 - Bare specifiers (`import x from 'lodash'`) are classified as **external** at resolution time, kept as a real node in the graph, but never opened, never inlined, never tree-shaken into. The file that imports one keeps that import statement untouched in the output. This is a real, intentional category, not an error state, and should be visually distinct in the graph view.
 - No `node_modules` resolution, no `package.json` main/exports field logic.
 - No minification. No source maps. Both are separate concerns, out of scope entirely.
-- Entry point is auto-detected (`package.json` main field, then conventional names like `index.js`, `src/index.js`), but always shown to the user for confirmation before anything runs. Never silently assumed.
+- The entry point is the file the user right-clicked. That explicit choice is the confirmation. The entry is never guessed or silently assumed.
 
 ## The Five Algorithms (Already Verified Correct Against Real Rollup Output)
 
@@ -53,6 +62,8 @@ All four were caused by treating source code as text to pattern-match instead of
 
 ## Pipeline UI
 
+The pipeline view renders inside a VS Code webview (an editor panel that displays ordinary HTML/CSS/JS). It's built with Vite into one bundle, loaded through `asWebviewUri`, and runs under a strict Content Security Policy that allows only nonce-marked scripts. Its colours come from VS Code theme variables, so it matches both light and dark themes; the passed/failed/not-started colours below map to the theme's own success/error/muted colours.
+
 The illustrator's pipeline view must resemble a real CI/CD pipeline (GitLab's pipeline view is the reference), not a row of plain labeled boxes. This is a durable structural requirement, every future stage that adds a new detail panel (merge, tree-shaking, chunking) must follow it, not just stage two's resolution view.
 
 **Structure**: five labeled stage columns, `RESOLVE`, `ORDER`, `MERGE`, `SHAKE`, `CHUNK`, uppercase muted headers. One job card per column (the pipeline is strictly sequential, no parallel jobs). Cards connect to their neighbors with soft curved connector lines, not straight lines or arrows.
@@ -66,11 +77,15 @@ The illustrator's pipeline view must resemble a real CI/CD pipeline (GitLab's pi
 
 **Interaction**: clicking a passed job card opens a detail panel below the row showing that job's real, actual computed output, never placeholder or fake data. Clicking a not-started card honestly shows it hasn't run. Only one detail panel open at a time.
 
-**Detail panel content is stage-specific and must be designed deliberately, not defaulted to the same generic layout for every stage**: resolution renders the dependency graph as an actual node-and-edge diagram, real nodes positioned in space (by depth from the entry point is the established approach), real connecting lines between a file and what it imports, solid for static edges and dashed for dynamic ones, not a text summary of node/edge counts with a flat list of filename badges standing in for it, that undersells the word "graph" and was a real gap the first time this got built. Ordering shows the sorted sequence, merge shows the actual merged code with collisions highlighted, tree-shaking shows kept versus removed declarations, chunking shows the real output chunk cards. Each of these gets designed when its own stage is built, this section only fixes the surrounding shell, the columns, cards, states, and click behavior, so every stage's detail panel lives inside a consistent pipeline instead of five independently-styled sections.
+**Detail panel content is stage-specific and must be designed deliberately, not defaulted to the same generic layout for every stage**: resolution renders the dependency graph as an actual node-and-edge diagram, real nodes positioned in space (by depth from the entry point is the established approach), real connecting lines between a file and what it imports, solid for static edges and dashed for dynamic ones, not a text summary of node/edge counts with a flat list of filename badges standing in for it, that undersells the word "graph" and was a real gap the first time this got built. Ordering shows the sorted sequence, with each file's position and what it depends on. Merge shows the actual merged code: real collision renames strongly highlighted, import-alias rewires in a quieter style, everything else unhighlighted. Tree-shaking shows kept versus removed statements and declarations, removed ones still visible but marked, each with its reason. Chunking shows the real output chunk cards.
 
-## Deployment
+**Merge and tree-shaking are per chunk.** They show what actually ships: one merge and one shake per output chunk, never one whole-graph pass that ignores chunk boundaries. Chunk membership has to be known before any per-chunk merge can run, so the MERGE stage owns computing it. A failure while computing membership therefore shows as a MERGE failure. CHUNK assembles the final output: cross-chunk imports and exports, plus `import()` targets rewritten to real chunk filenames. Each of these gets designed when its own stage is built, this section only fixes the surrounding shell, the columns, cards, states, and click behavior, so every stage's detail panel lives inside a consistent pipeline instead of five independently-styled sections.
 
-Openbundle deploys to GitHub Pages, no backend, matching the project's own client-side-only architecture. Served from a project-repo subpath (`/Openbundle/`), not a domain root, `vite.config.ts` must set `base` accordingly or every built asset reference breaks silently. Deployed automatically via GitHub Actions on every push to `master`, using GitHub's own Pages deployment actions, not a third-party `gh-pages` branch action.
+## Packaging
+
+Openbundle ships as an installable `.vsix` built with `vsce` (the VS Code extension packaging CLI). It is not published to the Marketplace yet. The extension host is bundled into one file, so core's Babel dependencies travel with it.
+
+The former GitHub Pages site and its deploy workflow are retired. The last website version is tagged `web-final`.
 
 ## Test Fixtures — Single Source Of Truth
 
@@ -104,7 +119,7 @@ fixtures/
 
 `core`'s test suite reads `fixtures/sample-project/` directly off disk (via Node's `fs`) to test resolution, ordering, merge, tree-shaking, and chunking against real files, the same files whose expected behavior was already verified against real Rollup output during design.
 
-`web`'s built-in sample project must load from this same folder at build time (Vite's `import.meta.glob` with raw string imports is the natural fit), not from a separately maintained TypeScript array. If stage one already created a hardcoded `sampleProject.ts` array, migrate it to read from `fixtures/sample-project/` instead, one canonical copy, never two.
+The extension's "Openbundle: Run on sample project" command runs this same folder, shipped with the extension. There is one canonical copy, never two, and never a separately maintained array of strings.
 
 `fixtures/external-import/` is a second, small, dedicated fixture solely for testing bare-specifier classification, it should contain a genuine `import` of something that isn't a real installed package (e.g. `import axios from 'axios'`) purely as a string the resolver must recognize as external and refuse to follow, alongside one real local file it does follow. Do not add external imports to `sample-project/`, that fixture's exact contents are already verified against real Rollup output and should stay untouched.
 
@@ -119,12 +134,28 @@ Every stage ships with real, automated tests before being considered done. At mi
 - A genuine naming collision between two independently-declared top-level identifiers gets renamed correctly, and unrelated identically-named-but-unrelated declarations in other files are left untouched.
 - An unreferenced declaration is removed from output; a declaration referenced only transitively (A calls B calls C) is kept.
 - A bare, side-effect-free expression statement is removed; a bare statement with a real side effect (e.g. a function call) is kept by default.
-- Two files, each dynamically imported, that both statically import the same third file, produce three physical output chunks, not two, with the shared file extracted rather than duplicated.
+- Two files, each dynamically imported, that both statically import the same third file, produce three physical output chunks besides the entry's main chunk (four in total), not two, with the shared file extracted rather than duplicated.
 - A bare specifier import is classified as external, appears in the graph, and is never opened or inlined.
+- `runPipeline`'s full result survives a JSON round trip unchanged, on every fixture.
+- A stage that throws is reported as failed with its real error message, and every later stage as not started.
+- Out-of-scope input (CommonJS, JSX, TypeScript, an import that climbs above the project root) fails RESOLVE with a readable message naming the file.
 
 ## Build Plan — Staged, One Commit/PR Per Stage
 
-Do not attempt multiple stages in one pass. Each stage should be small enough to actually review as a diff.
+Do not attempt multiple stages in one pass. Each stage should be small enough to actually review as a diff. Commit and push in small chunks within a stage, then stop for review at the end of it.
+
+### Current plan: the VS Code extension
+
+The illustrator moved from the website into a VS Code extension partway through the original stage 7. These stages replace the original stage 7:
+
+1. **Core completion** — the core fixes agreed during the original stage 7 work, then `runPipeline(entry, readFile)` and serializable output, all with tests. No UI work.
+2. **Extension scaffold** — `vscode/`, both commands, an `fs`-backed `readFile` rooted at the workspace folder, results printed to an output channel. No webview yet.
+3. **Webview shell** — the pipeline components ported from `web/src/pipeline/`, one Vite bundle, nonce-based CSP, theme colours, five job cards with real states.
+4. **Panel wiring** — every stage's detail panel, rendering only `runPipeline`'s real output, with tests that would fail on fake data.
+5. **Retire `web/`** — delete `web/`; update workspaces, `README.md`, and this brief.
+6. **Package** — an installable `.vsix` with `vsce`. No Marketplace publish yet.
+
+### Original plan (stages 1–6 complete, stage 7 superseded)
 
 1. **Scaffolding** — repo structure, `core/` and `web/` split, site shell, folder upload handling. No real bundling logic yet.
 2. **Parsing + Resolution** — Babel integration, dependency graph construction, external-package classification, entry-point detection and confirmation UI.
@@ -132,4 +163,4 @@ Do not attempt multiple stages in one pass. Each stage should be small enough to
 4. **Merge** — real scope-based collision detection and renaming. Slow down here specifically, this is where the first attempt broke three separate times.
 5. **Tree-shaking** — real reachability analysis against the AST/scope data.
 6. **Chunking** — dynamic import boundaries, shared-chunk extraction, output file generation.
-7. **Illustrator wiring** — connect the UI to each stage's real, already-computed output. No new bundling logic should be written in this stage.
+7. **Illustrator wiring** — connect the UI to each stage's real, already-computed output. No new bundling logic should be written in this stage. *(Superseded by the extension plan above.)*
