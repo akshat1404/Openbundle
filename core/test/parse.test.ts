@@ -74,3 +74,23 @@ describe("parseModule", () => {
     expect(boundNames).not.toContain("shadowed");
   });
 });
+
+describe("parseModule — out-of-scope syntax fails with a readable, located message", () => {
+  it("JSX names the file, line and column, and says JSX is out of scope", () => {
+    expect(() => parseModule("const ok = 1;\nconst a = <div />;\n", "src/view.js")).toThrow(
+      'Openbundle: cannot parse "src/view.js" at line 2, column 11: JSX is not supported. Openbundle handles plain ESM JavaScript only (no JSX, no TypeScript).',
+    );
+  });
+
+  it("a TypeScript annotation names the file and location, with the plain-JS reminder", () => {
+    expect(() => parseModule("function f(a: string) {}\n", "types.js")).toThrow(
+      'Openbundle: cannot parse "types.js" at line 1, column 13: Unexpected token, expected ",". Openbundle handles plain ESM JavaScript only (no JSX, no TypeScript).',
+    );
+  });
+
+  it("an ordinary syntax error is located the same way", () => {
+    expect(() => parseModule("const = 1;\n", "broken.js")).toThrow(
+      /^Openbundle: cannot parse "broken\.js" at line 1, column 7: Unexpected token\./,
+    );
+  });
+});

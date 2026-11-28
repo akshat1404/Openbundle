@@ -77,3 +77,13 @@ describe("buildDependencyGraph — import above the project root", () => {
     expect(reads).toEqual(["index.js"]);
   });
 });
+
+describe("buildDependencyGraph — syntax error in a reached file", () => {
+  it("names the imported file that failed to parse, not just the entry", () => {
+    const files = new Map([
+      ["index.js", "import { v } from './view.js';\nconsole.log(v);\n"],
+      ["view.js", "export const v = <p />;\n"],
+    ]);
+    expect(() => buildDependencyGraph("index.js", files)).toThrow(/cannot parse "view\.js" at line 1, column 18: JSX is not supported/);
+  });
+});

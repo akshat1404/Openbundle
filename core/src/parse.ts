@@ -56,10 +56,15 @@ export interface ParsedModule {
  * declarations, and its top-level scope bindings.
  */
 export function parseModule(source: string, path: string): ParsedModule {
-  const ast = parse(source, {
-    sourceType: "module",
-    sourceFilename: path,
-  });
+  let ast: File;
+  try {
+    ast = parse(source, {
+      sourceType: "module",
+      sourceFilename: path,
+    });
+  } catch (err) {
+    throw readableSyntaxError(err, path);
+  }
 
   const imports: ImportRecord[] = [];
   let boundNames: string[] = [];
@@ -93,6 +98,31 @@ export function parseModule(source: string, path: string): ParsedModule {
   }
 
   return { path, ast, imports, topLevelDeclarations, boundNames };
+}
+
+const PLAIN_JS_REMINDER = "Openbundle handles plain ESM JavaScript only (no JSX, no TypeScript).";
+
+/**
+ * Turn a Babel parse failure into one readable message: which file,
+ * where (1-based line and column, as an editor shows them), and why.
+ * JSX gets named outright; anything else keeps Babel's own reason
+ * (minus its "(line:col)" suffix, which is restated in front).
+ */
+function readableSyntaxError(err: unknown, path: string): Error {
+  const babel = err as {
+    message?: string;
+    loc?: { line: number; column: number };
+    missingPlugin?: string[];
+  };
+  if (!babel.loc || typeof babel.message !== "string") {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+  const reason = babel.missingPlugin?.includes("jsx")
+    ? "JSX is not supported"
+    : babel.message.replace(/\s*\(\d+:\d+\)$/, "").replace(/\.$/, "");
+  return new Error(
+    `Openbundle: cannot parse "${path}" at line ${babel.loc.line}, column ${babel.loc.column + 1}: ${reason}. ${PLAIN_JS_REMINDER}`,
+  );
 }
 
 function collectTopLevelDeclarations(stmt: t.Statement, out: TopLevelDeclarationRecord[]): void {
