@@ -40,6 +40,8 @@ export type {
   MergeCollision,
   MergedFileBlock,
   MergeOptions,
+  MergeRename,
+  CodeSegment,
   MergeResult,
 } from "./merge.js";
 

@@ -54,6 +54,34 @@ export interface MergeResult {
   blocks: MergedFileBlock[];
   /** Every top-level declared name's real, final identifier, by file — unchanged names map to themselves. Lets other chunks resolve what to import from this one. */
   finalNames: Map<string, Map<string, string>>;
+  /** Every rename merge applied: collision renames first (pass 1), then import-alias rewires (pass 2). */
+  renames: MergeRename[];
+  /** `code`, split so every printed occurrence of a renamed identifier is its own segment. Joining every `text` gives `code` exactly. */
+  segments: CodeSegment[];
+}
+
+/**
+ * One identifier merge renamed inside `file`.
+ * - "collision": `file`'s own top-level declaration `original` collided
+ *   with an earlier file's, so it became `renamedTo`.
+ * - "import-alias": `file` imported something under the local name
+ *   `original`; once everything shares one scope, that alias is rewired
+ *   to the real (possibly collision-renamed) name `renamedTo` of what it
+ *   imports from `importedFrom`.
+ */
+export interface MergeRename {
+  file: string;
+  original: string;
+  renamedTo: string;
+  kind: "collision" | "import-alias";
+  /** The file the alias imports from; null for a collision. */
+  importedFrom: string | null;
+}
+
+/** A run of merged code. `renameIndex` points into `renames` when this run is one printed occurrence of a renamed identifier. */
+export interface CodeSegment {
+  text: string;
+  renameIndex: number | null;
 }
 
 /**
@@ -102,6 +130,24 @@ export function mergeModules(
   const usedNames = new Set<string>();
   const renamesByFile = new Map<string, Map<string, string>>();
   const collisions: MergeCollision[] = [];
+  const renames: MergeRename[] = [];
+  const renameIndexByFile = new Map<string, Map<string, number>>(); // file -> original local name -> index in renames
+
+  function recordRename(rename: MergeRename) {
+    renameMapFor(renamesByFile, rename.file).set(rename.original, rename.renamedTo);
+    let byName = renameIndexByFile.get(rename.file);
+    if (!byName) {
+      byName = new Map();
+      renameIndexByFile.set(rename.file, byName);
+    }
+    const existing = byName.get(rename.original);
+    if (existing !== undefined) {
+      renames[existing] = rename;
+      return;
+    }
+    byName.set(rename.original, renames.length);
+    renames.push(rename);
+  }
 
   // Pass 1: collision detection among each file's own top-level declarations.
   for (const filePath of localOrder) {
@@ -115,7 +161,7 @@ export function mergeModules(
       }
       const renamedTo = allocateFreeName(name, usedNames);
       usedNames.add(renamedTo);
-      renameMapFor(renamesByFile, filePath).set(name, renamedTo);
+      recordRename({ file: filePath, original: name, renamedTo, kind: "collision", importedFrom: null });
       collisions.push({ name, file: filePath, renamedTo });
     }
   }
@@ -150,7 +196,13 @@ export function mergeModules(
         for (const spec of imp.specifiers) {
           const finalName = renamesByFile.get(targetFile)?.get(spec.imported) ?? spec.imported;
           if (spec.local !== finalName) {
-            renameMapFor(renamesByFile, filePath).set(spec.local, finalName);
+            recordRename({
+              file: filePath,
+              original: spec.local,
+              renamedTo: finalName,
+              kind: "import-alias",
+              importedFrom: targetFile,
+            });
           }
         }
         continue;
@@ -165,7 +217,13 @@ export function mergeModules(
       for (const spec of imp.specifiers) {
         const finalNameInTarget = target.finalNameOf.get(spec.imported) ?? spec.imported;
         if (spec.local !== finalNameInTarget) {
-          renameMapFor(renamesByFile, filePath).set(spec.local, finalNameInTarget);
+          recordRename({
+            file: filePath,
+            original: spec.local,
+            renamedTo: finalNameInTarget,
+            kind: "import-alias",
+            importedFrom: targetFile,
+          });
         }
         if (!crossChunkDemand.has(target.outputFile)) crossChunkDemand.set(target.outputFile, new Map());
         const byTarget = crossChunkDemand.get(target.outputFile)!;
@@ -175,13 +233,13 @@ export function mergeModules(
     }
   }
 
+  const taggedByFile = new Map<string, TaggedIdentifier[]>();
   const blocks: MergedFileBlock[] = localOrder.map((filePath) => {
     const node = graph.nodes.get(filePath);
-    const statements =
-      node && node.kind === "local"
-        ? buildFileStatements(node.module, renamesByFile.get(filePath))
-        : [];
-    return { file: filePath, statements };
+    if (!node || node.kind !== "local") return { file: filePath, statements: [] };
+    const built = buildFileStatements(node.module, renamesByFile.get(filePath), renameIndexByFile.get(filePath));
+    taggedByFile.set(filePath, built.tagged);
+    return { file: filePath, statements: built.statements };
   });
 
   // Prepend one synthesized `import` per distinct cross-chunk target
@@ -203,9 +261,17 @@ export function mergeModules(
       ? [{ file: "(chunk imports)", statements: crossChunkImportStatements }, ...blocks]
       : blocks;
 
-  const code = allBlocks.map((b) => renderBlockCode(b.file, b.statements)).join("\n\n");
+  const segments: CodeSegment[] = [];
+  allBlocks.forEach((b, i) => {
+    if (i > 0) pushText(segments, "\n\n");
+    for (const segment of renderBlockSegments(b.file, b.statements, taggedByFile.get(b.file) ?? [], renames)) {
+      if (segment.renameIndex === null) pushText(segments, segment.text);
+      else segments.push(segment);
+    }
+  });
+  const code = segments.map((seg) => seg.text).join("");
 
-  return { code, collisions, fileOrder: localOrder, blocks: allBlocks, finalNames };
+  return { code, collisions, fileOrder: localOrder, blocks: allBlocks, finalNames, renames, segments };
 }
 
 function renameMapFor(byFile: Map<string, Map<string, string>>, file: string): Map<string, string> {
@@ -243,12 +309,38 @@ function allocateFreeName(baseName: string, usedNames: Set<string>): string {
 function buildFileStatements(
   module: ParsedModule,
   fileRenames: Map<string, string> | undefined,
-): t.Statement[] {
+  renameIndexByName: Map<string, number> | undefined,
+): { statements: t.Statement[]; tagged: TaggedIdentifier[] } {
   const ast = t.cloneNode(module.ast, true);
+  const tagged: TaggedIdentifier[] = [];
 
   if (fileRenames && fileRenames.size > 0) {
     traverse(ast, {
       Program(path) {
+        // Collect every identifier node each rename will touch — the
+        // binding's declaration, its references, and its reassignments —
+        // from the real binding graph, before any rename runs. Scope.rename
+        // updates those same nodes in place; their original source
+        // location is what lets the renderer find them in the output.
+        for (const [oldName] of fileRenames) {
+          const binding = path.scope.getBinding(oldName);
+          const renameIndex = renameIndexByName?.get(oldName);
+          if (!binding || renameIndex === undefined) continue;
+          const nodes: t.Identifier[] = [binding.identifier];
+          for (const ref of binding.referencePaths) {
+            if (t.isIdentifier(ref.node)) nodes.push(ref.node);
+          }
+          for (const violation of binding.constantViolations) {
+            const ids = violation.getBindingIdentifiers() as Record<string, t.Identifier>;
+            if (ids[oldName]) nodes.push(ids[oldName]);
+            if (violation.isUpdateExpression() && t.isIdentifier(violation.node.argument, { name: oldName })) {
+              nodes.push(violation.node.argument);
+            }
+          }
+          for (const node of nodes) {
+            if (node.loc) tagged.push({ line: node.loc.start.line, column: node.loc.start.column, original: oldName, renameIndex });
+          }
+        }
         for (const [oldName, newName] of fileRenames) {
           path.scope.rename(oldName, newName);
         }
@@ -290,11 +382,84 @@ function buildFileStatements(
     body.push(stmt);
   }
 
-  return body;
+  return { statements: body, tagged };
 }
 
-function renderBlockCode(file: string, statements: t.Statement[]): string {
+/** One identifier occurrence a rename touched, keyed by where it sat in the original file. */
+interface TaggedIdentifier {
+  line: number;
+  column: number;
+  original: string;
+  renameIndex: number;
+}
+
+/**
+ * Render one file block (`// <file>` header + generated code) as
+ * segments, splitting out every printed occurrence of a renamed
+ * identifier. Positions come from the generator's own source mapping:
+ * each printed identifier maps back to its original line/column and
+ * original name, which is matched against the nodes tagged before
+ * renaming — an AST-level link, never a search of the output text.
+ */
+function renderBlockSegments(
+  file: string,
+  statements: t.Statement[],
+  tagged: TaggedIdentifier[],
+  renames: MergeRename[],
+): CodeSegment[] {
   const fileNode = t.file(t.program(statements));
-  const { code } = generate(fileNode, { comments: true });
-  return `// ${file}\n${code}`;
+  const header = `// ${file}\n`;
+
+  if (tagged.length === 0) {
+    const { code } = generate(fileNode, { comments: true });
+    return [{ text: header + code, renameIndex: null }];
+  }
+
+  const { code, rawMappings } = generate(fileNode, {
+    comments: true,
+    sourceMaps: true,
+    sourceFileName: file,
+  });
+
+  const taggedAt = new Map<string, TaggedIdentifier>();
+  for (const tag of tagged) taggedAt.set(`${tag.line}:${tag.column}:${tag.original}`, tag);
+
+  const lineStarts = [0];
+  for (let i = 0; i < code.length; i++) if (code[i] === "\n") lineStarts.push(i + 1);
+
+  const hits = new Map<number, { start: number; end: number; renameIndex: number }>();
+  for (const mapping of rawMappings ?? []) {
+    if (!mapping.name || !mapping.original) continue;
+    const tag = taggedAt.get(`${mapping.original.line}:${mapping.original.column}:${mapping.name}`);
+    if (!tag) continue;
+    const start = lineStarts[mapping.generated.line - 1] + mapping.generated.column;
+    const renamedTo = renames[tag.renameIndex].renamedTo;
+    // A shorthand property's key shares its value's original location
+    // but prints the old name; only the position that really prints the
+    // renamed identifier counts.
+    if (code.slice(start, start + renamedTo.length) !== renamedTo) continue;
+    if (/[\w$]/.test(code[start + renamedTo.length] ?? "")) continue;
+    hits.set(start, { start, end: start + renamedTo.length, renameIndex: tag.renameIndex });
+  }
+
+  const segments: CodeSegment[] = [];
+  let cursor = 0;
+  let pending = header;
+  for (const hit of [...hits.values()].sort((a, b) => a.start - b.start)) {
+    pending += code.slice(cursor, hit.start);
+    if (pending) segments.push({ text: pending, renameIndex: null });
+    segments.push({ text: code.slice(hit.start, hit.end), renameIndex: hit.renameIndex });
+    pending = "";
+    cursor = hit.end;
+  }
+  pending += code.slice(cursor);
+  if (pending) segments.push({ text: pending, renameIndex: null });
+  return segments;
+}
+
+/** Append plain text, merging it into the previous plain segment. */
+function pushText(segments: CodeSegment[], text: string): void {
+  const last = segments[segments.length - 1];
+  if (last && last.renameIndex === null) last.text += text;
+  else segments.push({ text, renameIndex: null });
 }
