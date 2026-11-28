@@ -94,3 +94,36 @@ describe("parseModule — out-of-scope syntax fails with a readable, located mes
     );
   });
 });
+
+describe("parseModule — CommonJS is rejected by scope analysis, not by spelling", () => {
+  const OUT_OF_SCOPE = "CommonJS is out of scope. Openbundle handles ESM only: use import/export instead.";
+
+  it("rejects an unbound require() call, naming the file and location", () => {
+    expect(() => parseModule("const ok = 1;\nconst fs = require('fs');\n", "legacy.js")).toThrow(
+      `Openbundle: "legacy.js" uses CommonJS ("require" at line 2, column 12). ${OUT_OF_SCOPE}`,
+    );
+  });
+
+  it("rejects module.exports", () => {
+    expect(() => parseModule("module.exports = { a: 1 };\n", "cjs.js")).toThrow(
+      `Openbundle: "cjs.js" uses CommonJS ("module" at line 1, column 1). ${OUT_OF_SCOPE}`,
+    );
+  });
+
+  it("rejects exports.x", () => {
+    expect(() => parseModule("export const ok = 1;\nexports.a = 1;\n", "mixed.js")).toThrow(
+      `Openbundle: "mixed.js" uses CommonJS ("exports" at line 2, column 1). ${OUT_OF_SCOPE}`,
+    );
+  });
+
+  it("accepts a file whose own declarations happen to use those names", () => {
+    const source = [
+      "function require(name) { return name; }",
+      "export const loaded = require('x');",
+      "export function wrap(module, exports) { return module + exports; }",
+      "export const meta = { require: 1, module: 2, exports: 3 };",
+      "export const call = meta.require + meta.module;",
+    ].join("\n");
+    expect(() => parseModule(source, "fine.js")).not.toThrow();
+  });
+});

@@ -68,8 +68,22 @@ export function parseModule(source: string, path: string): ParsedModule {
 
   const imports: ImportRecord[] = [];
   let boundNames: string[] = [];
+  let commonJsUse: { name: string; line: number; column: number } | null = null;
 
   traverse(ast, {
+    // CommonJS detection is scope-based: `require`/`module`/`exports`
+    // only count when they resolve to no binding anywhere in this file,
+    // i.e. they'd be CommonJS's own injected globals. A local function
+    // named `require`, a parameter named `module`, or a property key
+    // that spells `exports` is never a match.
+    Identifier(idPath) {
+      if (commonJsUse) return;
+      const { name } = idPath.node;
+      if (!COMMONJS_GLOBALS.has(name) || !idPath.isReferencedIdentifier()) return;
+      if (idPath.scope.getBinding(name)) return;
+      const loc = idPath.node.loc?.start;
+      commonJsUse = { name, line: loc?.line ?? 0, column: (loc?.column ?? 0) + 1 };
+    },
     Program(nodePath) {
       boundNames = Object.keys(nodePath.scope.bindings);
     },
@@ -92,6 +106,13 @@ export function parseModule(source: string, path: string): ParsedModule {
     },
   });
 
+  if (commonJsUse) {
+    const { name, line, column } = commonJsUse;
+    throw new Error(
+      `Openbundle: "${path}" uses CommonJS ("${name}" at line ${line}, column ${column}). CommonJS is out of scope. Openbundle handles ESM only: use import/export instead.`,
+    );
+  }
+
   const topLevelDeclarations: TopLevelDeclarationRecord[] = [];
   for (const stmt of ast.program.body) {
     collectTopLevelDeclarations(stmt, topLevelDeclarations);
@@ -99,6 +120,8 @@ export function parseModule(source: string, path: string): ParsedModule {
 
   return { path, ast, imports, topLevelDeclarations, boundNames };
 }
+
+const COMMONJS_GLOBALS = new Set(["require", "module", "exports"]);
 
 const PLAIN_JS_REMINDER = "Openbundle handles plain ESM JavaScript only (no JSX, no TypeScript).";
 
