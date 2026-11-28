@@ -5,9 +5,21 @@ import type { NodePath } from "@babel/traverse";
 import type { MergedFileBlock, MergeResult } from "./merge.js"; // MergedFileBlock re-used as ShakeResult's own block shape
 import { readDynamicImportSite } from "./dynamicImportDemand.js";
 
+/**
+ * Why an item was kept or removed.
+ * - reachable-from-entry: kept; a kept statement or reachable declaration references it.
+ * - demanded-by-another-chunk: kept only because another chunk imports it (externalRoots).
+ * - unreferenced: removed; nothing else references it at all.
+ * - referenced-only-by-removed: removed; every reference to it is in removed code.
+ * - side-effect-free: removed bare statement, provably no observable effect.
+ * - possible-side-effect: kept bare statement, effect can't be ruled out.
+ * - external-import: kept; external imports are never shaken.
+ */
 export type ShakeReason =
   | "reachable-from-entry"
+  | "demanded-by-another-chunk"
   | "unreferenced"
+  | "referenced-only-by-removed"
   | "side-effect-free"
   | "possible-side-effect"
   | "external-import";
@@ -17,7 +29,10 @@ export interface ShakeItem {
   label: string;
   file: string;
   kind: "declaration" | "statement" | "external-import";
+  kept: boolean;
   reason: ShakeReason;
+  /** The item's full generated code, as merge produced it. */
+  code: string;
 }
 
 export interface ShakeOptions {
@@ -35,6 +50,8 @@ export interface ShakeOptions {
 export interface ShakeResult {
   /** The shaken source: only kept statements, same per-file grouping merge used. */
   code: string;
+  /** Every statement and declaration, kept and removed, in merged program order. */
+  items: ShakeItem[];
   kept: ShakeItem[];
   removed: ShakeItem[];
   /** Kept statements per file, same grouping merge used — for chunking's further AST work (dynamic-import rewriting, export synthesis). */
@@ -123,19 +140,36 @@ export function shakeModules(
     }
   }
 
-  const kept: ShakeItem[] = [];
-  const removed: ShakeItem[] = [];
+  // Who references whom (self-references excluded): what separates
+  // "unreferenced" from "referenced only by removed code", and
+  // "reachable" from "kept only because another chunk asked for it".
+  const referrers = new Map<string, Unit[]>();
+  for (const unit of units) {
+    for (const refName of unit.references) {
+      const target = nameToUnit.get(refName);
+      if (!target || target.key === unit.key) continue;
+      if (!referrers.has(target.key)) referrers.set(target.key, []);
+      referrers.get(target.key)!.push(unit);
+    }
+  }
+
+  const items: ShakeItem[] = [];
   const keptStatementsByFile = new Map<string, t.Statement[]>();
 
   for (const unit of units) {
     const isKept = outputKept.has(unit.key);
-    const item: ShakeItem = {
+    const unitReferrers = referrers.get(unit.key) ?? [];
+    items.push({
       label: unit.label,
       file: unit.file,
       kind: unit.kind,
-      reason: reasonFor(unit, isKept),
-    };
-    (isKept ? kept : removed).push(item);
+      kept: isKept,
+      reason: reasonFor(unit, isKept, {
+        anyReferrer: unitReferrers.length > 0,
+        anyKeptReferrer: unitReferrers.some((r) => outputKept.has(r.key)),
+      }),
+      code: generate(unit.node, { comments: true }).code,
+    });
     if (isKept) {
       if (!keptStatementsByFile.has(unit.file)) keptStatementsByFile.set(unit.file, []);
       keptStatementsByFile.get(unit.file)!.push(unit.node);
@@ -156,12 +190,21 @@ export function shakeModules(
     })
     .join("\n\n");
 
-  return { code, kept, removed, blocks };
+  const kept = items.filter((i) => i.kept);
+  const removed = items.filter((i) => !i.kept);
+  return { code, items, kept, removed, blocks };
 }
 
-function reasonFor(unit: Unit, isKept: boolean): ShakeReason {
+function reasonFor(
+  unit: Unit,
+  isKept: boolean,
+  refs: { anyReferrer: boolean; anyKeptReferrer: boolean },
+): ShakeReason {
   if (unit.kind === "external-import") return "external-import";
-  if (unit.kind === "declaration") return isKept ? "reachable-from-entry" : "unreferenced";
+  if (unit.kind === "declaration") {
+    if (isKept) return refs.anyKeptReferrer ? "reachable-from-entry" : "demanded-by-another-chunk";
+    return refs.anyReferrer ? "referenced-only-by-removed" : "unreferenced";
+  }
   return isKept ? "possible-side-effect" : "side-effect-free";
 }
 

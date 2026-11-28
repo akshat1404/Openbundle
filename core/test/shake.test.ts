@@ -106,7 +106,7 @@ describe("shakeModules — fixtures/tree-shaking", () => {
     // either — matching real Rollup's output for the equivalent input.
     expect(shaken.code).not.toMatch(/ONLY_USED_BY_DEAD_CODE/);
     expect(
-      shaken.removed.some((r) => r.label === "ONLY_USED_BY_DEAD_CODE" && r.reason === "unreferenced"),
+      shaken.removed.some((r) => r.label === "ONLY_USED_BY_DEAD_CODE" && r.reason === "referenced-only-by-removed"),
     ).toBe(true);
     expect(
       shaken.removed.some((r) => r.reason === "side-effect-free" && r.label.includes("ONLY_USED_BY_DEAD_CODE")),
