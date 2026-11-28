@@ -35,7 +35,10 @@ export type {
 export { orderModules, orderModulesDetailed } from "./order.js";
 export type { OrderedModule } from "./order.js";
 
-export { mergeModules } from "./merge.js";
+// mergeModules and shakeModules stay internal: a whole-graph merge or
+// shake ignores chunk boundaries, so on any graph with a dynamic
+// import() its output is not a runnable bundle. runPipeline exposes
+// the real per-chunk results instead.
 export type {
   ExternalChunkTarget,
   MergeCollision,
@@ -46,7 +49,6 @@ export type {
   MergeResult,
 } from "./merge.js";
 
-export { shakeModules } from "./shake.js";
 export type { ShakeItem, ShakeOptions, ShakeReason, ShakeResult } from "./shake.js";
 
 export { chunkModules } from "./chunk.js";

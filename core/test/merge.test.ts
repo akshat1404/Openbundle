@@ -1,7 +1,8 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildDependencyGraph, mergeModules, orderModules } from "../src/index.js";
+import { buildDependencyGraph, orderModules } from "../src/index.js";
+import { mergeModules } from "../src/merge.js";
 import { loadFixtureProject } from "./fixtureLoader.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

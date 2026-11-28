@@ -2,7 +2,9 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
-import { buildDependencyGraph, mergeModules, orderModules, shakeModules } from "../src/index.js";
+import { buildDependencyGraph, orderModules } from "../src/index.js";
+import { mergeModules } from "../src/merge.js";
+import { shakeModules } from "../src/shake.js";
 import { loadFixtureProject } from "./fixtureLoader.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
