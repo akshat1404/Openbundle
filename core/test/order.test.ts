@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildDependencyGraph, orderModules } from "../src/index.js";
+import { buildDependencyGraph, orderModules, orderModulesDetailed } from "../src/index.js";
 import { loadFixtureProject } from "./fixtureLoader.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -53,5 +53,48 @@ describe("orderModules — circular static imports", () => {
     const graph = buildDependencyGraph("a.js", files);
 
     expect(() => orderModules(graph)).toThrow(/circular static import/i);
+  });
+});
+
+describe("orderModulesDetailed — each file's real ordering constraints", () => {
+  const graph = buildDependencyGraph("index.js", loadFixtureProject(sampleProjectDir));
+  const detailed = orderModulesDetailed(graph);
+
+  it("lists exactly the same sequence orderModules produces", () => {
+    expect(detailed.map((m) => m.file)).toEqual(orderModules(graph));
+  });
+
+  it("dependsOn is each file's static, local imports: dynamic edges are not ordering constraints", () => {
+    expect(Object.fromEntries(detailed.map((m) => [m.file, m.dependsOn]))).toEqual({
+      "config.js": [],
+      "utilsA.js": ["config.js"],
+      "utilsB.js": ["config.js"],
+      "sharedHelper.js": [],
+      "featureA.js": ["sharedHelper.js"],
+      "featureB.js": ["sharedHelper.js"],
+      "index.js": ["utilsA.js", "utilsB.js"],
+    });
+  });
+
+  it("every dependency sits at an earlier position, so the order can be checked by eye", () => {
+    for (const [position, m] of detailed.entries()) {
+      for (const dep of m.dependsOn) {
+        expect(detailed.findIndex((d) => d.file === dep)).toBeLessThan(position);
+      }
+    }
+  });
+
+  it("an external import is not a dependency, and two imports of one file count once", () => {
+    const g = buildDependencyGraph(
+      "index.js",
+      new Map([
+        ["index.js", "import { a } from './a.js';\nimport { b } from './a.js';\nimport x from 'lodash';\nconsole.log(a, b, x);\n"],
+        ["a.js", "export const a = 1;\nexport const b = 2;\n"],
+      ]),
+    );
+    expect(orderModulesDetailed(g)).toEqual([
+      { file: "a.js", dependsOn: [] },
+      { file: "index.js", dependsOn: ["a.js"] },
+    ]);
   });
 });

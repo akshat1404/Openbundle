@@ -1,5 +1,21 @@
 import type { DependencyGraph } from "./graph.js";
 
+/** One file in the real order, with the constraints that placed it there. */
+export interface OrderedModule {
+  file: string;
+  /**
+   * This file's static, local imports, deduplicated, in first-import
+   * order — exactly the constraints the sort enforced. Dynamic imports
+   * and external packages are never ordering constraints.
+   */
+  dependsOn: string[];
+}
+
+/** The real order as plain file paths. See orderModulesDetailed. */
+export function orderModules(graph: DependencyGraph): string[] {
+  return orderModulesDetailed(graph).map((m) => m.file);
+}
+
 /**
  * Real dependencies-before-dependents order for every local file in the
  * graph — a topological sort over static edges only.
@@ -15,15 +31,19 @@ import type { DependencyGraph } from "./graph.js";
  * External nodes are skipped: they're never written as output, but their
  * presence in the graph is never an error.
  */
-export function orderModules(graph: DependencyGraph): string[] {
+export function orderModulesDetailed(graph: DependencyGraph): OrderedModule[] {
   const localIds = [...graph.nodes.keys()].filter((id) => graph.nodes.get(id)!.kind === "local");
   const localSet = new Set(localIds);
 
   // "before" edges: dependency -> importer. A node's in-degree is how
   // many of its own static dependencies haven't been emitted yet.
   const dependents = new Map<string, string[]>();
+  const dependsOn = new Map<string, string[]>();
   const inDegree = new Map<string, number>();
-  for (const id of localIds) inDegree.set(id, 0);
+  for (const id of localIds) {
+    inDegree.set(id, 0);
+    dependsOn.set(id, []);
+  }
 
   const seenOrderEdges = new Set<string>();
   for (const edge of graph.edges) {
@@ -38,6 +58,7 @@ export function orderModules(graph: DependencyGraph): string[] {
 
     if (!dependents.has(edge.to)) dependents.set(edge.to, []);
     dependents.get(edge.to)!.push(edge.from);
+    dependsOn.get(edge.from)!.push(edge.to);
     inDegree.set(edge.from, (inDegree.get(edge.from) ?? 0) + 1);
   }
 
@@ -61,5 +82,5 @@ export function orderModules(graph: DependencyGraph): string[] {
     throw new Error(`Openbundle: circular static import detected among: ${unresolved.join(", ")}`);
   }
 
-  return order;
+  return order.map((file) => ({ file, dependsOn: dependsOn.get(file)! }));
 }

@@ -31,7 +31,8 @@ export type {
   ProjectFiles,
 } from "./graph.js";
 
-export { orderModules } from "./order.js";
+export { orderModules, orderModulesDetailed } from "./order.js";
+export type { OrderedModule } from "./order.js";
 
 export { mergeModules } from "./merge.js";
 export type {
