@@ -60,3 +60,20 @@ describe("buildDependencyGraph — fixtures/external-import", () => {
     }
   });
 });
+
+describe("buildDependencyGraph — import above the project root", () => {
+  it("fails with a clear error and never reads the clamped in-project path", () => {
+    const reads: string[] = [];
+    const files = new Map([
+      ["index.js", "import { x } from '../../outside.js';\nconsole.log(x);\n"],
+      ["outside.js", "export const x = 'wrong file';\n"],
+    ]);
+    const tracking = new Map(files);
+    tracking.get = (key: string) => {
+      reads.push(key);
+      return files.get(key);
+    };
+    expect(() => buildDependencyGraph("index.js", tracking)).toThrow(/climbs above the project root/);
+    expect(reads).toEqual(["index.js"]);
+  });
+});

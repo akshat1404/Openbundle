@@ -26,3 +26,19 @@ describe("resolveRelativeImport", () => {
     expect(resolveRelativeImport("src/features/a.js", "../shared.js")).toBe("src/shared.js");
   });
 });
+
+describe("resolveRelativeImport — climbing above the project root", () => {
+  it("throws instead of clamping ../../outside.js to a different in-project file", () => {
+    expect(() => resolveRelativeImport("index.js", "../../outside.js")).toThrow(
+      'Openbundle: "index.js" imports "../../outside.js", which climbs above the project root',
+    );
+  });
+
+  it("throws even when the path climbs out and back in", () => {
+    expect(() => resolveRelativeImport("src/a.js", "../../src/b.js")).toThrow(/climbs above the project root/);
+  });
+
+  it("still allows climbing up to, but not past, the root", () => {
+    expect(resolveRelativeImport("src/features/a.js", "../../shared.js")).toBe("shared.js");
+  });
+});
