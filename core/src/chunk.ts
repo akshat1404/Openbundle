@@ -75,6 +75,32 @@ export interface ChunkResult {
  * point at whatever the target chunk's actual output filename is.
  */
 export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResult {
+  const plan = planChunks(graph, order);
+  const merges = mergeChunks(graph, order, plan);
+  const shakes = shakeChunks(graph, plan, merges);
+  return assembleChunks(graph, plan, merges, shakes);
+}
+
+/** Task 1's result: which chunks exist, which files each owns, and what each needs from the others. */
+export interface ChunkPlan {
+  chunks: Chunk[];
+  fileToChunk: Map<string, string>;
+  /** consumingChunk -> targetFile -> Set<originalName> */
+  staticDemand: DemandMap;
+  /** targetChunk -> targetFile -> Set<originalName>, aggregated across consumers */
+  exportDemandByChunk: Map<string, Map<string, Set<string>>>;
+  /** Dependencies first: a chunk that's imported from comes before the chunk that imports it. */
+  processingOrder: Chunk[];
+}
+
+/** One chunk's shake, plus the names it was asked to keep (and will export) for other chunks. */
+export interface ChunkShake {
+  shake: ShakeResult;
+  externalRoots: Set<string> | undefined;
+}
+
+/** Task 1: chunk entries, static-only membership, shared-chunk extraction, cross-chunk demand. */
+export function planChunks(graph: DependencyGraph, order: string[]): ChunkPlan {
   const dynamicEntryFiles = findDynamicEntryFiles(graph);
   const chunkEntryFiles = [graph.entry, ...dynamicEntryFiles];
   const adjacency = buildStaticAdjacency(graph);
@@ -83,7 +109,7 @@ export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResu
   );
   const allLocalFiles = order.filter((f) => graph.nodes.get(f)?.kind === "local");
 
-  // --- Task 1: partition into dedicated (single-owner) and shared (multi-owner) file sets.
+  // Partition into dedicated (single-owner) and shared (multi-owner) file sets.
   const dedicated = new Map<string, string[]>();
   for (const entry of chunkEntryFiles) dedicated.set(entry, []);
   const sharedGroups = new Map<string, string[]>(); // sorted-owners key -> files
@@ -127,21 +153,28 @@ export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResu
   const fileToChunk = new Map<string, string>();
   for (const c of chunks) for (const f of c.files) fileToChunk.set(f, c.outputFile);
 
-  // --- static cross-chunk demand: consumingChunk -> targetFile -> Set<originalName>
   const staticDemand = computeStaticCrossChunkDemand(graph, fileToChunk);
   const exportDemandByChunk = computeExportDemandPerChunk(staticDemand, fileToChunk);
-
   const processingOrder = topoSortChunks(chunks, staticDemand, fileToChunk);
-  const mergedByChunk = new Map<string, MergeResult>();
-  const outputs: ChunkOutput[] = [];
 
-  for (const chunk of processingOrder) {
-    // --- Task 3 (imports): resolve every cross-chunk target this
-    // chunk's files need, using the already-merged target chunk's real
-    // final names.
+  return { chunks, fileToChunk, staticDemand, exportDemandByChunk, processingOrder };
+}
+
+/**
+ * Task 2 (merge): one scope-hoisted merge per chunk, in processing
+ * order, so a consumer resolves the real, final identifier of what it
+ * imports from an already-merged chunk. Keyed by output file, inserted
+ * in processing order.
+ */
+export function mergeChunks(graph: DependencyGraph, order: string[], plan: ChunkPlan): Map<string, MergeResult> {
+  const mergedByChunk = new Map<string, MergeResult>();
+
+  for (const chunk of plan.processingOrder) {
+    // Task 3 (imports): every cross-chunk target this chunk's files
+    // need, using the already-merged target chunk's real final names.
     const externalChunks = new Map<string, { outputFile: string; finalNameOf: Map<string, string> }>();
-    for (const [targetFile] of staticDemand.get(chunk.outputFile) ?? []) {
-      const targetChunkId = fileToChunk.get(targetFile)!;
+    for (const [targetFile] of plan.staticDemand.get(chunk.outputFile) ?? []) {
+      const targetChunkId = plan.fileToChunk.get(targetFile)!;
       const targetMerge = mergedByChunk.get(targetChunkId);
       if (!targetMerge) {
         throw new Error(
@@ -155,10 +188,28 @@ export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResu
     }
 
     const chunkOrder = order.filter((f) => chunk.files.includes(f));
-    const merge = mergeModules(graph, chunkOrder, { externalChunks });
-    mergedByChunk.set(chunk.outputFile, merge);
+    mergedByChunk.set(chunk.outputFile, mergeModules(graph, chunkOrder, { externalChunks }));
+  }
 
-    // --- Task 2: this chunk's real shake roots.
+  return mergedByChunk;
+}
+
+/**
+ * Task 2 (shake): one shake per chunk, seeded with that chunk's real
+ * external demand. The main chunk's roots are its own kept statements.
+ * A dynamic-entry chunk's roots are whatever's destructured from
+ * `await import(...)` at its call site(s). A shared chunk's roots are
+ * whatever its consuming chunks actually import from it.
+ */
+export function shakeChunks(
+  graph: DependencyGraph,
+  plan: ChunkPlan,
+  merges: Map<string, MergeResult>,
+): Map<string, ChunkShake> {
+  const shakes = new Map<string, ChunkShake>();
+
+  for (const chunk of plan.processingOrder) {
+    const merge = merges.get(chunk.outputFile)!;
     let externalRoots: Set<string> | undefined;
     if (chunk.kind === "dynamic-entry") {
       const entryFile = chunk.entryFiles[0];
@@ -169,21 +220,41 @@ export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResu
           ? new Set(merge.blocks.flatMap((b) => declarationNamesOfBlock(b)))
           : new Set([...demand].map((n) => finalNamesForEntry.get(n) ?? n));
     } else if (chunk.kind === "shared") {
-      externalRoots = translateDemand(exportDemandByChunk.get(chunk.outputFile), merge);
+      externalRoots = translateDemand(plan.exportDemandByChunk.get(chunk.outputFile), merge);
     }
-    // main chunk: no external demand at all — same whole-graph roots as before.
+    // main chunk: no external demand at all.
 
     const shake = shakeModules(merge, chunk.entryFiles[0] ?? chunk.files[0] ?? "", { externalRoots });
+    shakes.set(chunk.outputFile, { shake, externalRoots });
+  }
 
+  return shakes;
+}
+
+/**
+ * Task 3: the physical output. The main chunk's own `import('./x.js')`
+ * is rewritten, as a real AST edit, to the target chunk's real output
+ * filename; a chunk something demands from gets a real trailing
+ * `export` for exactly what's demanded; chunk-to-chunk edges come from
+ * the plan, not from re-parsing generated code.
+ */
+export function assembleChunks(
+  graph: DependencyGraph,
+  plan: ChunkPlan,
+  merges: Map<string, MergeResult>,
+  shakes: Map<string, ChunkShake>,
+): ChunkResult {
+  const outputs: ChunkOutput[] = [];
+
+  for (const chunk of plan.processingOrder) {
+    const merge = merges.get(chunk.outputFile)!;
+    const { shake, externalRoots } = shakes.get(chunk.outputFile)!;
     let blocks = shake.blocks;
 
-    // --- Task 3 (dynamic boundary): rewrite the main chunk's own
-    // `import('./featureA.js')` to point at the real generated filename.
     if (chunk.kind === "main") {
-      blocks = rewriteDynamicImportTargets(blocks, fileToChunk);
+      blocks = rewriteDynamicImportTargets(blocks, plan.fileToChunk);
     }
 
-    // --- Task 3 (exports): a real trailing `export` for exactly what's demanded.
     const exported = [...(externalRoots ?? [])];
     if (chunk.kind !== "main" && exported.length > 0) {
       blocks = appendExportStatement(blocks, exported);
@@ -192,7 +263,7 @@ export function chunkModules(graph: DependencyGraph, order: string[]): ChunkResu
     outputs.push({ chunk, code: renderChunkCode(blocks), merge, shake, exported });
   }
 
-  const edges = computeChunkEdges(graph, chunks, fileToChunk, staticDemand);
+  const edges = computeChunkEdges(graph, plan.chunks, plan.fileToChunk, plan.staticDemand);
   return { chunks: outputs, edges };
 }
 
