@@ -29,6 +29,7 @@ export type {
   GraphNode,
   LocalGraphNode,
   ProjectFiles,
+  ReadFile,
 } from "./graph.js";
 
 export { orderModules, orderModulesDetailed } from "./order.js";
@@ -50,3 +51,20 @@ export type { ShakeItem, ShakeOptions, ShakeReason, ShakeResult } from "./shake.
 
 export { chunkModules } from "./chunk.js";
 export type { Chunk, ChunkEdge, ChunkKind, ChunkOutput, ChunkResult } from "./chunk.js";
+
+export { runPipeline } from "./pipeline.js";
+export type {
+  ChunkIdentity,
+  ChunkStageOutput,
+  FinalChunkOutput,
+  MergeChunkOutput,
+  MergeOutput,
+  OrderOutput,
+  PipelineResult,
+  ResolveOutput,
+  ShakeChunkOutput,
+  ShakeOutput,
+  StageName,
+  StageReport,
+  StageStatus,
+} from "./pipeline.js";

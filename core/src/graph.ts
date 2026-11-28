@@ -3,10 +3,17 @@ import { isExternalSpecifier, resolveRelativeImport } from "./resolvePath.js";
 
 /**
  * A project's files as project-relative path -> source text.
- * Populated from a fixture directory in tests, or from an uploaded
- * file list in the browser. Core never reads the filesystem itself.
+ * Populated from a fixture directory in tests. Core never reads the
+ * filesystem itself.
  */
 export type ProjectFiles = Map<string, string>;
+
+/**
+ * Reads one project-relative file on demand: its source text, or
+ * undefined if it does not exist. Core calls it only for files it
+ * actually reaches, once each. The caller decides where bytes come from.
+ */
+export type ReadFile = (path: string) => string | undefined;
 
 export interface LocalGraphNode {
   kind: "local";
@@ -43,7 +50,8 @@ export interface DependencyGraph {
  * ever parsed once. Relative imports are resolved and walked; bare
  * specifiers become external nodes and are never opened.
  */
-export function buildDependencyGraph(entry: string, files: ProjectFiles): DependencyGraph {
+export function buildDependencyGraph(entry: string, files: ProjectFiles | ReadFile): DependencyGraph {
+  const readFile: ReadFile = typeof files === "function" ? files : (path) => files.get(path);
   const nodes = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
   const queue: string[] = [entry];
@@ -52,7 +60,7 @@ export function buildDependencyGraph(entry: string, files: ProjectFiles): Depend
     const currentPath = queue.shift()!;
     if (nodes.has(currentPath)) continue; // dedupe: already visited/parsed
 
-    const source = files.get(currentPath);
+    const source = readFile(currentPath);
     if (source === undefined) {
       throw new Error(`Openbundle: cannot resolve "${currentPath}", file not found in project`);
     }
