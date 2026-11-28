@@ -123,3 +123,67 @@ describe("shakeModules — fixtures/external-import", () => {
     expect(shaken.kept.some((k) => k.kind === "external-import")).toBe(true);
   });
 });
+
+/**
+ * A whole-graph merge keeps a dynamically-imported file in the same
+ * scope as its `import()` call site. Shake must count what that call
+ * site really uses from it — the same demand rule chunking uses
+ * (dynamicImportDemand.ts) — or it deletes code the call site needs.
+ */
+describe("shakeModules — dynamic import() targets in the same scope", () => {
+  function shakeProject(files: Record<string, string>) {
+    const graph = buildDependencyGraph("index.js", new Map(Object.entries(files)));
+    const order = orderModules(graph);
+    const merged = mergeModules(graph, order);
+    return { graph, order, shaken: shakeModules(merged, graph.entry) };
+  }
+
+  it("keeps what sample-project's import() calls destructure, and what that code needs in turn", () => {
+    const { shaken } = shakeFixture(sampleProjectDir);
+    const keptLabels = shaken.kept.map((k) => k.label);
+    expect(keptLabels).toEqual(expect.arrayContaining(["runFeatureA", "runFeatureB", "helper"]));
+    expect(shaken.removed.map((r) => r.label)).toEqual(["UNUSED_FLAG"]);
+  });
+
+  it("the kept declarations really run: runFeatureA/runFeatureB resolve, through helper, in the shaken scope", () => {
+    // The whole-graph output still says `import('./featureA.js')`, a file
+    // that output doesn't ship, so firing the click can't prove anything.
+    // Calling the destructured functions in the same scope does: before
+    // this fix, this threw `ReferenceError: runFeatureA is not defined`.
+    const { shaken } = shakeFixture(sampleProjectDir);
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    const originalLog = console.log;
+    (globalThis as { document?: unknown }).document = new JSDOM().window.document;
+    console.log = () => {};
+    try {
+      // eslint-disable-next-line no-new-func
+      const result = new Function(`${shaken.code}\nreturn [runFeatureA(), runFeatureB()];`)();
+      expect(result).toEqual(["processed(A)", "processed(B)"]);
+    } finally {
+      console.log = originalLog;
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it("fallback: a non-destructured import() keeps every export of its target", () => {
+    const { shaken } = shakeProject({
+      "index.js": "import('./lazy.js').then((mod) => console.log(mod));\n",
+      "lazy.js": [
+        "export function a() { return 'a'; }",
+        "export const b = 'b';",
+        "export class C {}",
+      ].join("\n"),
+    });
+    const keptInLazy = shaken.kept.filter((k) => k.file === "lazy.js").map((k) => k.label);
+    expect(keptInLazy).toEqual(["a", "b", "C"]);
+    expect(shaken.removed).toEqual([]);
+  });
+
+  it("an import() inside removed code demands nothing — its target's declarations are removed too", () => {
+    const { shaken } = shakeProject({
+      "index.js": "function neverCalled() { return import('./lazy.js'); }\nconsole.log('live');\n",
+      "lazy.js": "export function a() { return 'a'; }\n",
+    });
+    expect(shaken.removed.map((r) => `${r.file}:${r.label}`)).toEqual(["index.js:neverCalled", "lazy.js:a"]);
+  });
+});

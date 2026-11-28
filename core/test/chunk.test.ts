@@ -141,3 +141,19 @@ function findChunk(result: ReturnType<typeof chunkModules>, outputFile: string) 
   if (!found) throw new Error(`no chunk found for ${outputFile}`);
   return found;
 }
+
+describe("chunkModules — non-destructured import() fallback", () => {
+  it("a dynamic-entry chunk loaded without destructuring exports every declaration", () => {
+    const files = new Map(
+      Object.entries({
+        "index.js": "import('./lazy.js').then((mod) => console.log(mod));\n",
+        "lazy.js": "export function a() { return 'a'; }\nexport const b = 'b';\nexport class C {}\n",
+      }),
+    );
+    const graph = buildDependencyGraph("index.js", files);
+    const result = chunkModules(graph, orderModules(graph));
+    const lazy = result.chunks.find((c) => c.chunk.outputFile === "lazy.chunk.js")!;
+    expect(lazy.exported.sort()).toEqual(["C", "a", "b"]);
+    expect(lazy.shake.removed).toEqual([]);
+  });
+});

@@ -3,6 +3,7 @@ import generate from "@babel/generator";
 import * as t from "@babel/types";
 import type { NodePath } from "@babel/traverse";
 import type { MergedFileBlock, MergeResult } from "./merge.js"; // MergedFileBlock re-used as ShakeResult's own block shape
+import { readDynamicImportSite } from "./dynamicImportDemand.js";
 
 export type ShakeReason =
   | "reachable-from-entry"
@@ -84,7 +85,7 @@ export function shakeModules(
     for (const name of unit.declaredNames) nameToUnit.set(name, unit);
   }
 
-  discoverReferences(units);
+  discoverReferences(units, merge.finalNames);
 
   const outputKept = new Set<string>();
   const visited = new Set<string>();
@@ -251,8 +252,16 @@ function makeUnit(file: string, stmt: t.Statement, index: number): Unit {
  * actually reads, resolved through the whole flattened program's real
  * scope — not text matching. Runs one traverse over a disposable clone
  * of the merged statements (never mutates merge's own AST).
+ *
+ * An `import()` whose target file is part of this same merge is a real
+ * reference too: the unit containing the call site references whatever
+ * that call site uses from the target (dynamicImportDemand.ts — the same
+ * rule chunking uses), translated to the target's final merged names.
+ * It's a reference, not an unconditional root, so an `import()` inside
+ * removed code keeps nothing alive. A target outside this merge (another
+ * chunk) has no entry in `finalNames` and is not this pass's concern.
  */
-function discoverReferences(units: Unit[]): void {
+function discoverReferences(units: Unit[], finalNames: Map<string, Map<string, string>>): void {
   const topLevelNames = new Set(units.flatMap((u) => u.declaredNames));
   if (topLevelNames.size === 0) return;
 
@@ -268,6 +277,19 @@ function discoverReferences(units: Unit[]): void {
 
         const stmtPath = programPath.get(`body.${index}`) as NodePath;
         stmtPath.traverse({
+          ImportExpression(importPath) {
+            const site = readDynamicImportSite(importPath, unit.file);
+            if (!site) return;
+            const targetNames = finalNames.get(site.targetFile);
+            if (!targetNames) return;
+            const demanded =
+              site.demand === "all"
+                ? [...targetNames.values()]
+                : [...site.demand].map((n) => targetNames.get(n) ?? n);
+            for (const name of demanded) {
+              if (topLevelNames.has(name)) unit.references.add(name);
+            }
+          },
           Identifier(idPath) {
             if (!idPath.isReferencedIdentifier()) return;
             const name = idPath.node.name;
